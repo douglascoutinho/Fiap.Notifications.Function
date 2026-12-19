@@ -48,15 +48,59 @@ passou a usar filas do Azure Storage como mensageria das funções.
 
 Pré-requisitos: Azure CLI, Azure Functions Core Tools v4 e .NET 10 SDK.
 
-```bash
+Valores deste projeto:
+
+| Recurso | Nome |
+|---|---|
+| Grupo de recursos | `Fiap-func` |
+| Região | `westus2` |
+| Function App | `function-notifications-tlwbjf` |
+| Conta de armazenamento | `stnotiftlwbjf` |
+
+Os nomes do Function App e da conta de armazenamento são gerados pelo Bicep (veja as saídas `functionAppName` e o nome da conta no resultado do deploy). Comandos em PowerShell, na ordem de execução:
+
+```powershell
+# 0. Ferramentas
+az --version
+func --version
+dotnet --version
+
+# 1. Login e assinatura
 az login
+az account list --output table
+az account set --subscription "<NOME_OU_ID_DA_ASSINATURA>"
+az account show --output table
 
-# 1. Infraestrutura (use o grupo de recursos existente)
-az deployment group create -g Fiap -f infra/main.bicep
+# 2. Grupo de recursos (crie só se não existir)
+az group show --name Fiap-func --output table
+az group create --name Fiap-func --location westus2
 
-# 2. Código das funções (use o nome retornado em "functionAppName")
+# 3. Infraestrutura (Function App, plano de consumo, storage e Application Insights)
+az deployment group create -g Fiap-func -f infra/main.bicep
+az resource list --resource-group Fiap-func --output table
+
+# 4. Código das funções (use o nome retornado em "functionAppName")
 cd src/Notifications.Function
-func azure functionapp publish <functionAppName>
+dotnet build -c Release
+func azure functionapp publish function-notifications-tlwbjf
+
+# 5. Conferir
+az functionapp function list --name function-notifications-tlwbjf --resource-group Fiap-func --output table
+az functionapp show --name function-notifications-tlwbjf --resource-group Fiap-func --query "{estado:state, host:defaultHostName}" --output table
+```
+
+Se a Function App estiver parada: `az functionapp start --name function-notifications-tlwbjf --resource-group Fiap-func` (ou `restart`).
+
+Antes de publicar, confira dois pontos:
+
+- O `host.json` precisa ter `"messageEncoding": "none"` nas extensões de fila (as APIs enviam JSON em texto puro, sem Base64). Sem isso, a Function não consegue ler as mensagens.
+- A Function, a API de usuários, a de catálogo e a de pagamentos precisam usar a **mesma conta de armazenamento**. Veja os nomes das configurações da Function (sem os valores):
+
+```powershell
+az functionapp config appsettings list --name function-notifications-tlwbjf --resource-group Fiap-func --query "[].name" --output tsv
+
+# Para definir uma configuração (não coloque segredos em arquivos versionados)
+az functionapp config appsettings set --name function-notifications-tlwbjf --resource-group Fiap-func --settings "NOME=VALOR"
 ```
 
 ## Executar localmente
@@ -98,10 +142,103 @@ curl -X POST "https://<functionAppName>.azurewebsites.net/api/notificar" \
   -d '"Olá, notificação de teste"'
 ```
 
-## Ajuste nos produtores (Users API, Payments API e demais)
+## Operação: filas, logs e teste do fluxo completo
 
-Quem publicava no RabbitMQ passa a gravar na fila do Azure. Pacote: `Azure.Storage.Queues`.
-Troque a implementação de `PublishService`, mantendo os mesmos nomes de fila:
+### Conferir as filas
+
+Os comandos usam o login do Azure (`--auth-mode login`), que exige o papel *Storage Queue Data Contributor* na conta de armazenamento. Se der "permission denied", use `--connection-string` como na seção *Testar*.
+
+```powershell
+# Listar as filas
+az storage queue list --account-name stnotiftlwbjf --auth-mode login --query "[].name" --output tsv
+
+# Ver (sem remover) as mensagens da fila de pagamentos e da fila de erro
+az storage message peek --queue-name notificacao-payment-processed-event --account-name stnotiftlwbjf --auth-mode login --num-messages 10
+az storage message peek --queue-name notificacao-payment-processed-event-poison --account-name stnotiftlwbjf --auth-mode login --num-messages 10
+
+# Limpar uma fila (apaga todas as mensagens)
+az storage message clear --queue-name notificacao-payment-processed-event --account-name stnotiftlwbjf --auth-mode login
+```
+
+### Acompanhar o log (abra em um terminal e deixe rodando)
+
+```powershell
+az functionapp log tail --name function-notifications-tlwbjf --resource-group Fiap-func
+```
+
+No portal: Function App → **Log stream** (ao vivo), **Invocations** (cada execução) ou **Logs** (Application Insights), por exemplo `traces | order by timestamp desc | take 50`.
+
+### Teste isolado da Function (sem as APIs)
+
+```powershell
+$msg = '{"Key":"3f2b8f0e-1c1a-4c1e-9d55-0a7c3c1d9a11","Event":"PaymentProcessedEvent","Data":{"IdUsuario":1,"Nome":"Teste","Email":"<SEU_EMAIL>","IdJogo":1,"Preco":99.9,"StatusPagamento":1}}'
+
+az storage message put --queue-name notificacao-payment-processed-event --account-name stnotiftlwbjf --auth-mode login --content $msg
+```
+
+Em poucos segundos: uma nova invocação no log, a fila vazia, e o texto da notificação registrado no log (o envio de e-mail é simulado).
+
+### Teste do fluxo completo (APIs + Function)
+
+```powershell
+# Terminal 1: acesso ao catálogo
+kubectl port-forward svc/catalog-api 8092:8092
+
+# Terminais 2 e 3: logs das APIs
+kubectl logs deploy/payments-api-deployment -f --since=1m
+kubectl logs deploy/catalog-api-deployment -f --since=1m | Select-String "Mensagem recebida|Falha|Exception|fila"
+```
+
+No Swagger do catálogo (http://127.0.0.1:8092/swagger), faça **Authorize** com `Bearer <token da API de usuários>` e envie `POST /api/Biblioteca` com `{ "id_Jogo": 1, "preco": 99.9, "email": "<SEU_EMAIL>" }`. Sequência esperada:
+
+1. O catálogo publica em `queue-order-placed`.
+2. Pagamentos: `Pedido recebido: OrderPlacedEvent ...`.
+3. Pagamentos publica em `catalogo-payment-processed-event` e `notificacao-payment-processed-event`.
+4. Catálogo: `Mensagem recebida: PaymentProcessedEvent ... Status: Aprovado`.
+5. A Function registra uma nova invocação com a notificação.
+
+O simulador reprova 20% dos pagamentos. Se cair em "Reprovado", repita o pedido.
+
+### Problemas comuns
+
+| Sintoma | Causa provável |
+|---|---|
+| A fila da Function acumula mensagens e nada acontece | Function parada, em outra conta de armazenamento, ou `host.json` sem `"messageEncoding": "none"` |
+| Mensagem foi para a fila `-poison` | A Function falhou 5 vezes: veja o erro no log, corrija e reenvie a mensagem para a fila principal |
+| A fila fica vazia e não há invocação | As APIs não estão publicando: confira o log de pagamentos e o campo `azureStorageConta` em `GET /api/Ambiente/Variavel-Secret-V2` de cada API |
+
+### Segurança: rotacionar a chave da conta de armazenamento
+
+```powershell
+az storage account keys renew --account-name stnotiftlwbjf --resource-group Fiap-func --key key1
+
+# Recriar o Secret das APIs com a connection string nova (copie-a no portal antes)
+$cs = (Get-Clipboard -Raw).Trim()
+kubectl delete secret azure-storage-credentials --ignore-not-found
+kubectl create secret generic azure-storage-credentials --from-literal=connection-string="$cs"
+Remove-Variable cs
+kubectl rollout restart deployment/users-api-deployment
+kubectl rollout restart deployment/catalog-api-deployment
+kubectl rollout restart deployment/payments-api-deployment
+```
+
+Atualize também a configuração de conexão da Function com a chave nova. Para apagar **todos** os recursos no fim do trabalho (inclui a conta de armazenamento e as filas): `az group delete --name Fiap-func --yes --no-wait`.
+
+## Produtores (Users API, Catalog API e Payments API)
+
+Os produtores já foram migrados do RabbitMQ para o Azure Storage Queue (pacote `Azure.Storage.Queues`, mensagem em JSON de texto puro, sem Base64). Cada um grava na fila com o mesmo nome que a Function lê:
+
+| Produtor | Publica em | Consumidor |
+|---|---|---|
+| Users API | `user-created-event` | `UserCreatedFunction` |
+| Payments API | `notificacao-payment-processed-event` e `catalogo-payment-processed-event` | `PaymentProcessedFunction` e a API de catálogo |
+| Catalog API | `queue-order-placed` | API de pagamentos |
+
+- A exchange fanout `payment-processed-exchange` do RabbitMQ não existe no Storage Queue. Por isso a API de pagamentos publica a mesma mensagem nas duas filas de resultado, uma para cada consumidor.
+- A connection string da conta de armazenamento fica em segredo (Secret `azure-storage-credentials` no Kubernetes, user-secrets localmente), nunca no repositório.
+- Todas as APIs precisam usar a mesma conta de armazenamento da Function.
+
+Exemplo de publicação, usado nas APIs:
 
 ```csharp
 using Azure.Storage.Queues;
@@ -118,12 +255,6 @@ public class QueuePublishService(IConfiguration configuration)
 }
 ```
 
-- **Users API:** publicar em `user-created-event`.
-- **Payments API:** a exchange fanout `payment-processed-exchange` não existe no Storage Queue;
-  publique direto em `notificacao-payment-processed-event`. Se outro serviço também consumia essa
-  exchange, ele precisa de uma fila própria e o produtor deve enviar a mensagem para cada uma.
-- A connection string da conta de armazenamento fica em segredo (Secret do Kubernetes, user-secrets), nunca no repositório.
-
 ## Tratamento de falhas
 
 Se uma função lançar exceção (por exemplo, JSON inválido), a mensagem volta para a fila e é
@@ -136,6 +267,7 @@ Depois de validar as funções:
 
 ```bash
 kubectl delete deploy notifications-api-deployment
+kubectl delete deploy rabbitmq   # só se nenhum outro serviço usar o RabbitMQ (as APIs de usuários, catálogo e pagamentos já usam as filas do Azure)
 ```
 
 ## Custos

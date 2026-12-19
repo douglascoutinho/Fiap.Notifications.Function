@@ -1,0 +1,276 @@
+============================================================================
+ COMANDOS DA AZURE FUNCTION DE NOTIFICACOES  (em ordem de execucao)
+ PowerShell (Windows)
+============================================================================
+
+Valores usados (confira se continuam os mesmos no seu ambiente):
+  Resource group ..... Fiap-func
+  Regiao ............. westus2
+  Function App ....... function-notifications-tlwbjf
+  Storage account .... stnotiftlwbjf
+  Fila lida .......... notificacao-payment-processed-event
+  Fila de erro ....... notificacao-payment-processed-event-poison
+
+Onde houver <...> troque pelo valor real. A pasta do projeto da Function
+(a que tem o .csproj e o host.json) e chamada aqui de <PASTA_DA_FUNCTION>.
+Eu nao tenho o repositorio da Function, entao os nomes de arquivos do Bicep
+e de app settings abaixo sao os que voce deve conferir no seu projeto.
+
+
+----------------------------------------------------------------------------
+ ETAPA 1 - FERRAMENTAS
+----------------------------------------------------------------------------
+
+# 1.1 Versoes instaladas
+az --version
+func --version
+dotnet --version
+
+# Se faltar alguma (winget):
+#   winget install Microsoft.AzureCLI
+#   winget install Microsoft.Azure.FunctionsCoreTools
+#   winget install Microsoft.DotNet.SDK.10
+
+
+----------------------------------------------------------------------------
+ ETAPA 2 - LOGIN E ASSINATURA
+----------------------------------------------------------------------------
+
+# 2.1 Login
+az login
+
+# 2.2 Ver as assinaturas e escolher a correta
+az account list --output table
+az account set --subscription "<NOME_OU_ID_DA_ASSINATURA>"
+
+# 2.3 Confirmar
+az account show --output table
+
+
+----------------------------------------------------------------------------
+ ETAPA 3 - INFRAESTRUTURA (so na primeira vez, ou se algo foi apagado)
+----------------------------------------------------------------------------
+
+# 3.1 O grupo de recursos existe?
+az group show --name Fiap-func --output table
+
+# 3.2 Se NAO existir, criar
+az group create --name Fiap-func --location westus2
+
+# 3.3 Criar/atualizar os recursos com o Bicep
+#     (storage, plano Consumption e Function App)
+cd <PASTA_DO_BICEP>
+az deployment group create `
+  --resource-group Fiap-func `
+  --template-file <ARQUIVO>.bicep
+
+# 3.4 Conferir o que foi criado
+az resource list --resource-group Fiap-func --output table
+
+
+----------------------------------------------------------------------------
+ ETAPA 4 - CONFERIR A CONFIGURACAO ANTES DE PUBLICAR
+----------------------------------------------------------------------------
+
+# 4.1 No host.json da Function, a fila precisa ler TEXTO PURO.
+#     As APIs enviam o JSON em texto puro (sem Base64). Deve existir:
+#       "extensions": { "queues": { "messageEncoding": "none" } }
+Get-Content <PASTA_DA_FUNCTION>\host.json
+
+# 4.2 App settings atuais da Function App
+#     (so os NOMES; nao imprime os valores)
+az functionapp config appsettings list `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func `
+  --query "[].name" --output tsv
+
+# 4.3 A Function precisa estar na MESMA conta de armazenamento das APIs
+#     (Users, Catalog e Payments). Veja a conta que a Function usa:
+az functionapp config appsettings list `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func `
+  --query "[?name=='AzureWebJobsStorage'].name" --output tsv
+
+# 4.4 Se faltar alguma configuracao (ex.: e-mail), definir.
+#     Troque NOME e VALOR. Nao coloque segredos em arquivos versionados.
+az functionapp config appsettings set `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func `
+  --settings "NOME=VALOR"
+
+
+----------------------------------------------------------------------------
+ ETAPA 5 - COMPILAR E PUBLICAR A FUNCTION
+----------------------------------------------------------------------------
+
+# 5.1 Compilar localmente (deve terminar sem erro)
+cd <PASTA_DA_FUNCTION>
+dotnet build -c Release
+
+# 5.2 Publicar no Azure
+func azure functionapp publish function-notifications-tlwbjf
+
+# 5.3 Confirmar que a Function foi registrada
+az functionapp function list `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func `
+  --output table
+
+# 5.4 Estado da Function App (deve ser "Running")
+az functionapp show `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func `
+  --query "{estado:state, host:defaultHostName}" --output table
+
+# 5.5 Se estiver parada, iniciar / reiniciar
+az functionapp start   --name function-notifications-tlwbjf --resource-group Fiap-func
+az functionapp restart --name function-notifications-tlwbjf --resource-group Fiap-func
+
+
+----------------------------------------------------------------------------
+ ETAPA 6 - FILAS DO AZURE (conferir antes de testar)
+----------------------------------------------------------------------------
+
+# Dica: em vez de colar a connection string no comando, use o login do Azure
+# (--auth-mode login). Precisa do papel "Storage Queue Data Contributor"
+# na conta de armazenamento.
+
+# 6.1 Listar as filas
+az storage queue list `
+  --account-name stnotiftlwbjf `
+  --auth-mode login `
+  --query "[].name" --output tsv
+
+# 6.2 Mensagens que estao na fila da Function (sem remove-las)
+az storage message peek `
+  --queue-name notificacao-payment-processed-event `
+  --account-name stnotiftlwbjf `
+  --auth-mode login `
+  --num-messages 10
+
+# 6.3 Ha mensagens com erro (poison)?
+az storage message peek `
+  --queue-name notificacao-payment-processed-event-poison `
+  --account-name stnotiftlwbjf `
+  --auth-mode login `
+  --num-messages 10
+
+# Se o --auth-mode login der "permission denied", use a chave da conta SEM
+# imprimir na tela:
+#   $key = az storage account keys list --account-name stnotiftlwbjf --resource-group Fiap-func --query "[0].value" -o tsv
+#   (use --account-key $key nos comandos acima e depois: Remove-Variable key)
+
+
+----------------------------------------------------------------------------
+ ETAPA 7 - ACOMPANHAR O LOG DA FUNCTION (abra em um terminal e deixe rodando)
+----------------------------------------------------------------------------
+
+# 7.1 Log ao vivo
+az functionapp log tail `
+  --name function-notifications-tlwbjf `
+  --resource-group Fiap-func
+
+# Pelo portal: Function App -> "Log stream"  (ao vivo)
+#              Function App -> Functions -> (funcao) -> "Invocations"
+#              Function App -> "Logs" (Application Insights, consulta Kusto):
+#                traces | order by timestamp desc | take 50
+
+
+----------------------------------------------------------------------------
+ ETAPA 8 - TESTE ISOLADO DA FUNCTION (sem passar pelas APIs)
+----------------------------------------------------------------------------
+
+# Coloca uma mensagem de pagamento APROVADO na fila da Function.
+# Troque o e-mail pelo seu. StatusPagamento: 1 = Aprovado, 2 = Reprovado.
+
+$msg = '{"Key":"3f2b8f0e-1c1a-4c1e-9d55-0a7c3c1d9a11","Event":"PaymentProcessedEvent","Data":{"IdUsuario":1,"Nome":"Teste","Email":"<SEU_EMAIL>","IdJogo":1,"Preco":99.9,"StatusPagamento":1}}'
+
+az storage message put `
+  --queue-name notificacao-payment-processed-event `
+  --account-name stnotiftlwbjf `
+  --auth-mode login `
+  --content $msg
+
+# Resultado esperado em ate alguns segundos:
+#   - uma nova "invocation" no log da etapa 7;
+#   - a fila esvazia (6.2 sem mensagens);
+#   - o e-mail chega (olhe tambem a caixa de spam).
+
+
+----------------------------------------------------------------------------
+ ETAPA 9 - TESTE DO FLUXO COMPLETO (APIs + Function)
+----------------------------------------------------------------------------
+
+# 9.1 Port-forward do catalogo (terminal separado, deixe aberto)
+kubectl port-forward svc/catalog-api 8092:8092
+
+# 9.2 Logs das APIs (um terminal para cada)
+kubectl logs deploy/payments-api-deployment -f --since=1m
+kubectl logs deploy/catalog-api-deployment -f --since=1m | Select-String "Mensagem recebida|Falha|Exception|fila"
+
+# 9.3 No Swagger do catalogo (http://127.0.0.1:8092/swagger):
+#       - Authorize com "Bearer <token da API de usuarios>"
+#       - POST /api/Biblioteca  { "id_Jogo": 1, "preco": 99.9, "email": "<SEU_EMAIL>" }
+#
+# 9.4 Sequencia esperada:
+#       catalogo publica em queue-order-placed
+#       pagamentos:  "Pedido recebido: OrderPlacedEvent ..."
+#       pagamentos publica em catalogo-payment-processed-event
+#                              e notificacao-payment-processed-event
+#       catalogo:    "Mensagem recebida: PaymentProcessedEvent ... Status: Aprovado"
+#       Function:    nova invocation (log da etapa 7) e e-mail enviado
+#     (20% dos pagamentos sao reprovados no simulador; repita o pedido se
+#      cair em "Reprovado".)
+
+
+----------------------------------------------------------------------------
+ ETAPA 10 - PROBLEMAS: ONDE OLHAR
+----------------------------------------------------------------------------
+
+# A fila da Function ACUMULA mensagens e nada acontece:
+#   - Function parada (5.4/5.5) ou em outra conta de armazenamento (4.3);
+#   - host.json sem "messageEncoding": "none" (4.1).
+
+# Mensagem foi para a fila "-poison":
+#   - a Function falhou 5 vezes; veja o erro no log (etapa 7) e reenvie
+#     a mensagem para a fila principal depois de corrigir.
+
+# A fila da Function fica VAZIA e nao ha invocation:
+#   - as APIs nao estao publicando: confira o log do pagamento (9.2) e se
+#     as APIs usam a mesma conta (GET /api/Ambiente/Variavel-Secret-V2,
+#     campo "azureStorageConta").
+
+# Limpar uma fila (cuidado: apaga todas as mensagens):
+az storage message clear `
+  --queue-name notificacao-payment-processed-event `
+  --account-name stnotiftlwbjf `
+  --auth-mode login
+
+
+----------------------------------------------------------------------------
+ ETAPA 11 - SEGURANCA E LIMPEZA
+----------------------------------------------------------------------------
+
+# 11.1 Rotacionar a chave da conta de armazenamento (a key1 passou pelo seu
+#      terminal e pela area de transferencia). Depois, atualize o Secret
+#      "azure-storage-credentials" no Kubernetes e o app setting da Function.
+az storage account keys renew `
+  --account-name stnotiftlwbjf `
+  --resource-group Fiap-func `
+  --key key1
+
+# 11.2 Recriar o Secret das APIs com a chave nova (sem digitar a chave):
+#      copie a Connection string no portal e rode:
+$cs = (Get-Clipboard -Raw).Trim()
+kubectl delete secret azure-storage-credentials --ignore-not-found
+kubectl create secret generic azure-storage-credentials --from-literal=connection-string="$cs"
+Remove-Variable cs
+kubectl rollout restart deployment/users-api-deployment
+kubectl rollout restart deployment/catalog-api-deployment
+kubectl rollout restart deployment/payments-api-deployment
+
+# 11.3 Apagar TUDO da Function no fim do trabalho (cuidado: remove o grupo
+#      inteiro, inclusive a conta de armazenamento e as filas)
+# az group delete --name Fiap-func --yes --no-wait
+
+============================================================================
